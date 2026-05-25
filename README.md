@@ -1,4 +1,4 @@
-# CountV1: BoolGeom
+# Counting Beyond What Is Seen
 
 Code and paper draft for studying latent geometry enumeration in vision-language models. BoolGeom asks models to count the primitive solids that generated a visible 3D surface, rather than only counting visible components.
 
