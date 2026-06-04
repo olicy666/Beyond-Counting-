@@ -188,16 +188,18 @@ def estimate_surface_normals(node: CSGNode, points: np.ndarray, step: float = 1e
 
 
 def colorize_points(points: np.ndarray, normals: Optional[np.ndarray] = None) -> np.ndarray:
-    """Create lightweight RGB colors for point-cloud inspection."""
-    pts = np.asarray(points, dtype=np.float32)
-    z = pts[:, 2]
-    z_norm = (z - z.min()) / max(float(z.max() - z.min()), 1e-8)
+    """Create soft pastel colors suitable for paper figures.
 
-    # Teal-to-gold height ramp with normal-based diffuse shading. The colors are
-    # only for visualization; geometry labels remain in the JSON metadata.
-    low = np.array([34.0, 124.0, 174.0], dtype=np.float32)
-    high = np.array([246.0, 190.0, 67.0], dtype=np.float32)
-    base = low[None, :] * (1.0 - z_norm[:, None]) + high[None, :] * z_norm[:, None]
+    Uses a warm cream-to-white shading ramp with Lambertian diffuse
+    and a subtle fill light for depth cues.
+    """
+    pts = np.asarray(points, dtype=np.float32)
+    n_pts = len(pts)
+
+    cool = np.array([72, 145, 205], dtype=np.float32)
+    warm = np.array([245, 240, 230], dtype=np.float32)
+
+    base = np.tile(warm, (n_pts, 1))
 
     if normals is not None:
         n = np.asarray(normals, dtype=np.float32)
@@ -205,14 +207,20 @@ def colorize_points(points: np.ndarray, normals: Optional[np.ndarray] = None) ->
         n = np.clip(n, -1.0, 1.0)
         n_norm = np.linalg.norm(n, axis=1, keepdims=True)
         n = n / np.maximum(n_norm, 1e-8)
-        light = np.array([0.35, -0.45, 0.82], dtype=np.float32)
+
+        light = np.array([0.4, -0.5, 0.77], dtype=np.float32)
         light /= np.linalg.norm(light)
+
         with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-            diffuse = n @ light
-        diffuse = np.nan_to_num(diffuse, nan=0.0, posinf=1.0, neginf=0.0)
-        diffuse = np.clip(diffuse, 0.0, 1.0)
-        shade = 0.52 + 0.48 * diffuse
-        base = base * shade[:, None]
+            diffuse = np.clip(n @ light, 0.0, 1.0)
+
+        shade = 0.35 + 0.50 * diffuse + 0.15 * (1.0 - diffuse)
+
+        for ch in range(3):
+            ch_color = cool[ch] * (1.0 - shade) + warm[ch] * shade
+            base[:, ch] = ch_color
+
+        base *= (0.92 + 0.08 * shade)[:, None]
 
     return np.clip(np.round(base), 0, 255).astype(np.uint8)
 

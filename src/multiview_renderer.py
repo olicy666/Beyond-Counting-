@@ -1,6 +1,6 @@
 """Multi-view renderer for 3D CSG point clouds.
 
-Generates orthographic views from 6 standard viewpoints:
+Generates views from 6 standard viewpoints:
 front, back, left, right, top, bottom.
 """
 from __future__ import annotations
@@ -27,6 +27,44 @@ def load_ply_points(ply_path: str) -> np.ndarray:
     return np.array(verts, dtype=np.float32)
 
 
+def load_ply_with_attributes(
+    ply_path: str,
+) -> Tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
+    """Load points, normals, and colors from ASCII PLY file.
+
+    Returns (points, normals_or_None, colors_or_None).
+    """
+    verts, norms, colors = [], [], []
+    has_normals = False
+    has_colors = False
+    with open(ply_path) as f:
+        in_header = True
+        in_data = False
+        for line in f:
+            if in_header:
+                if "property float nx" in line:
+                    has_normals = True
+                if "property uchar red" in line:
+                    has_colors = True
+                if line.startswith("end_header"):
+                    in_header = False
+                    in_data = True
+            elif in_data:
+                parts = line.strip().split()
+                if len(parts) >= 3:
+                    verts.append([float(parts[0]), float(parts[1]), float(parts[2])])
+                    idx = 3
+                    if has_normals and len(parts) >= idx + 3:
+                        norms.append([float(parts[idx]), float(parts[idx+1]), float(parts[idx+2])])
+                        idx += 3
+                    if has_colors and len(parts) >= idx + 3:
+                        colors.append([int(parts[idx]), int(parts[idx+1]), int(parts[idx+2])])
+    pts = np.array(verts, dtype=np.float32)
+    nrm = np.array(norms, dtype=np.float32) if norms else None
+    clr = np.array(colors, dtype=np.uint8) if colors else None
+    return pts, nrm, clr
+
+
 def normalize_points(points: np.ndarray) -> np.ndarray:
     """Center and scale points to unit sphere."""
     points = np.asarray(points, dtype=np.float32)
@@ -42,18 +80,114 @@ def normalize_points(points: np.ndarray) -> np.ndarray:
     return pts
 
 
+def _render_points(
+    img_size: int,
+    px: np.ndarray,
+    py: np.ndarray,
+    depth: np.ndarray,
+    point_sizes: np.ndarray,
+    colors: Optional[np.ndarray],
+    default_color: Tuple[int, int, int] = (128, 128, 128),
+) -> Image.Image:
+    """Render points back-to-front with per-point colors."""
+    img = np.ones((img_size, img_size, 3), dtype=np.uint8) * 255
+
+    order = np.argsort(-depth)
+    if colors is None:
+        fill = np.array(default_color, dtype=np.uint8)
+        for i in order:
+            x0, y0, ps = int(px[i]), int(py[i]), int(point_sizes[i])
+            for dx in range(ps):
+                for dy in range(ps):
+                    cx = x0 + dx
+                    cy = y0 + dy
+                    if 0 <= cx < img_size and 0 <= cy < img_size:
+                        img[cy, cx] = fill
+    else:
+        colors_arr = np.asarray(colors, dtype=np.uint8)
+        for i in order:
+            x0, y0, ps = int(px[i]), int(py[i]), int(point_sizes[i])
+            fill = colors_arr[i]
+            for dx in range(ps):
+                for dy in range(ps):
+                    cx = x0 + dx
+                    cy = y0 + dy
+                    if 0 <= cx < img_size and 0 <= cy < img_size:
+                        img[cy, cx] = fill
+
+    return Image.fromarray(img)
+
+
+def project_perspective(
+    points: np.ndarray,
+    view_dir: np.ndarray,
+    up: np.ndarray,
+    img_size: int = 224,
+    point_size: int = 2,
+    colors: Optional[np.ndarray] = None,
+    camera_dist: float = 2.5,
+    fov: float = 60.0,
+) -> Image.Image:
+    """Project points with perspective projection (simulates a PLY viewer).
+
+    camera_dist: distance from camera to object center (in normalized coords).
+    fov: vertical field of view in degrees.
+    """
+    points = np.asarray(points, dtype=np.float32)
+    finite = np.isfinite(points).all(axis=1)
+    points = points[finite]
+    if colors is not None:
+        colors = np.asarray(colors, dtype=np.uint8)[finite]
+    if len(points) == 0:
+        return Image.fromarray(np.ones((img_size, img_size, 3), dtype=np.uint8) * 255)
+
+    view_dir = view_dir / np.linalg.norm(view_dir)
+    right = np.cross(view_dir, up)
+    right = right / np.linalg.norm(right)
+    up_corrected = np.cross(right, view_dir)
+    up_corrected = up_corrected / np.linalg.norm(up_corrected)
+
+    camera_pos = view_dir * camera_dist
+    rel = points - camera_pos
+
+    x = rel @ right
+    y = rel @ up_corrected
+    depth = rel @ (-view_dir)
+
+    focal = (img_size / 2.0) / np.tan(np.radians(fov / 2.0))
+
+    valid_depth = depth > 0.01
+    rel_depth = np.where(valid_depth, depth, 1.0)
+    px = (x * focal / rel_depth + img_size / 2.0).astype(np.int32)
+    py = (img_size / 2.0 - y * focal / rel_depth).astype(np.int32)
+
+    point_scales = np.where(valid_depth, focal / rel_depth, 0.0)
+    point_sizes = np.clip(point_size * camera_dist * point_scales / focal, 1.0, 20.0).astype(np.int32)
+    point_sizes = np.clip(point_sizes, 1, 20)
+
+    depth = np.where(valid_depth, depth, np.inf)
+    valid = valid_depth & (px >= 0) & (px < img_size) & (py >= 0) & (py < img_size)
+    px_v, py_v, depth_v = px[valid], py[valid], depth[valid]
+    ps_v = point_sizes[valid]
+    colors_v = colors[valid] if colors is not None else None
+
+    return _render_points(img_size, px_v, py_v, depth_v, ps_v, colors_v)
+
+
 def project_orthographic(
     points: np.ndarray,
     view_dir: np.ndarray,
     up: np.ndarray,
     img_size: int = 224,
     point_size: int = 2,
-    mode: str = "points",
+    colors: Optional[np.ndarray] = None,
 ) -> Image.Image:
     """Project points orthographically onto an image plane."""
     points = np.asarray(points, dtype=np.float32)
     finite = np.isfinite(points).all(axis=1)
     points = points[finite]
+    if colors is not None:
+        colors = np.asarray(colors, dtype=np.uint8)[finite]
     if len(points) == 0:
         return Image.fromarray(np.ones((img_size, img_size, 3), dtype=np.uint8) * 255)
 
@@ -84,59 +218,12 @@ def project_orthographic(
 
     valid = (px >= 0) & (px < img_size) & (py >= 0) & (py < img_size)
     px_v, py_v, depth_v = px[valid], py[valid], depth[valid]
+    ps_v = np.full(len(px_v), point_size, dtype=np.int32)
+    colors_v = colors[valid] if colors is not None else None
 
-    if mode == "points":
-        img = np.ones((img_size, img_size, 3), dtype=np.uint8) * 255
-        for dx in range(point_size):
-            for dy in range(point_size):
-                cx = np.clip(px_v + dx, 0, img_size - 1)
-                cy = np.clip(py_v + dy, 0, img_size - 1)
-                img[cy, cx] = [30, 30, 30]
-        return Image.fromarray(img)
-
-    zbuf = np.full((img_size, img_size), -np.inf, dtype=np.float32)
-    # Larger depth means closer for the current view direction convention.
-    order = np.argsort(depth_v)
-    for idx in order:
-        x0, y0, z0 = int(px_v[idx]), int(py_v[idx]), float(depth_v[idx])
-        for dx in range(-point_size, point_size + 1):
-            for dy in range(-point_size, point_size + 1):
-                if dx * dx + dy * dy > point_size * point_size:
-                    continue
-                cx = x0 + dx
-                cy = y0 + dy
-                if 0 <= cx < img_size and 0 <= cy < img_size and z0 > zbuf[cy, cx]:
-                    zbuf[cy, cx] = z0
-
-    mask = np.isfinite(zbuf)
-    if mode == "silhouette":
-        img = np.ones((img_size, img_size, 3), dtype=np.uint8) * 255
-        img[mask] = [35, 35, 35]
-        return Image.fromarray(img)
-
-    img = np.ones((img_size, img_size, 3), dtype=np.uint8) * 255
-    if mask.any():
-        z = zbuf[mask]
-        z_min, z_max = float(z.min()), float(z.max())
-        zn = (zbuf - z_min) / max(z_max - z_min, 1e-8)
-        if mode == "depth":
-            shade = (255 - 205 * zn).clip(35, 255).astype(np.uint8)
-            img[mask] = np.stack([shade[mask], shade[mask], shade[mask]], axis=1)
-        elif mode == "surface":
-            # A restrained single-material look: near surfaces are darker and
-            # slightly warmer; far surfaces stay pale.
-            shade = (225 - 145 * zn).clip(55, 240)
-            r = (shade + 8).clip(0, 255)
-            g = (shade + 16).clip(0, 255)
-            b = (shade + 22).clip(0, 255)
-            img[mask] = np.stack([r[mask], g[mask], b[mask]], axis=1).astype(np.uint8)
-        else:
-            raise ValueError(f"unknown render mode: {mode}")
-
-    return Image.fromarray(img)
+    return _render_points(img_size, px_v, py_v, depth_v, ps_v, colors_v)
 
 
-# Standard 6 viewpoints
 VIEWPOINTS = {
     "front":  {"view_dir": np.array([0, 0, 1]),  "up": np.array([0, 1, 0])},
     "back":   {"view_dir": np.array([0, 0, -1]), "up": np.array([0, 1, 0])},
@@ -152,17 +239,36 @@ def render_multiview(
     img_size: int = 224,
     point_size: int = 2,
     views: Optional[List[str]] = None,
-    mode: str = "points",
+    colors: Optional[np.ndarray] = None,
+    projection: str = "orthographic",
+    camera_dist: float = 2.5,
+    fov: float = 60.0,
 ) -> Dict[str, Image.Image]:
-    """Render point cloud from multiple viewpoints."""
+    """Render point cloud from multiple viewpoints.
+
+    projection: 'orthographic' for parallel projection,
+                'perspective' for perspective projection (matches PLY viewers).
+    """
     pts = normalize_points(points)
+    if colors is not None:
+        colors = colors[:len(pts)] if len(colors) > len(pts) else colors
+
     if views is None:
         views = list(VIEWPOINTS.keys())
 
     result = {}
     for view_name in views:
         vp = VIEWPOINTS[view_name]
-        img = project_orthographic(pts, vp["view_dir"], vp["up"], img_size, point_size, mode=mode)
+        if projection == "perspective":
+            img = project_perspective(
+                pts, vp["view_dir"], vp["up"], img_size, point_size,
+                colors=colors, camera_dist=camera_dist, fov=fov,
+            )
+        else:
+            img = project_orthographic(
+                pts, vp["view_dir"], vp["up"], img_size, point_size,
+                colors=colors,
+            )
         result[view_name] = img
 
     return result
@@ -191,11 +297,12 @@ def render_sample_multiview(
     ply_path: str,
     output_path: str,
     img_size: int = 224,
-    mode: str = "surface",
 ) -> str:
     """Render a single sample's multi-view grid and save."""
-    points = load_ply_points(ply_path)
-    views = render_multiview(points, img_size=img_size, mode=mode)
+    points, normals, colors = load_ply_with_attributes(ply_path)
+    views = render_multiview(
+        points, img_size=img_size, colors=colors,
+    )
     grid = create_multiview_grid(views)
     Path(output_path).parent.mkdir(parents=True, exist_ok=True)
     grid.save(output_path)
@@ -207,9 +314,21 @@ if __name__ == "__main__":
     parser.add_argument("--ply", required=True, help="Path to PLY file")
     parser.add_argument("--output", default="multiview_test.png", help="Output image path")
     parser.add_argument("--size", type=int, default=224, help="Image size per view")
-    parser.add_argument("--mode", default="surface", choices=["points", "surface", "depth", "silhouette"],
-                        help="Render mode")
+    parser.add_argument("--point-size", type=int, default=2, help="Point size in pixels")
+    parser.add_argument("--projection", default="orthographic", choices=["orthographic", "perspective"],
+                        help="Projection type")
+    parser.add_argument("--camera-dist", type=float, default=2.5,
+                        help="Camera distance from object center (perspective only)")
+    parser.add_argument("--fov", type=float, default=60.0,
+                        help="Vertical FOV in degrees (perspective only)")
     args = parser.parse_args()
 
-    out = render_sample_multiview(args.ply, args.output, args.size, args.mode)
-    print(f"Saved multi-view grid to {out}")
+    points, normals, colors = load_ply_with_attributes(args.ply)
+    views = render_multiview(
+        points, img_size=args.size, point_size=args.point_size, colors=colors,
+        projection=args.projection, camera_dist=args.camera_dist, fov=args.fov,
+    )
+    grid = create_multiview_grid(views)
+    Path(args.output).parent.mkdir(parents=True, exist_ok=True)
+    grid.save(args.output)
+    print(f"Saved multi-view grid to {args.output}")

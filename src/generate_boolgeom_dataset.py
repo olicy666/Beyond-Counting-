@@ -40,8 +40,6 @@ from csg_sampling import (
 )
 from csg_mesh import sample_grid_surface_points
 from multiview_renderer import create_multiview_grid, render_multiview
-from csg_render import VIEWPOINTS as SDF_VIEWPOINTS
-from csg_render import render_sdf_multiview, render_sdf_view
 
 
 VIEWS_3 = ["front", "right", "top"]
@@ -87,20 +85,20 @@ def apply_point_cloud_perturbation(
 
     if perturbation_type == "voxel_quantization":
         scale = _point_cloud_scale(pts)
-        voxel_ratio = float(rng.uniform(0.012, 0.028))
+        voxel_ratio = float(rng.uniform(0.002, 0.006))
         voxel_size = voxel_ratio * scale
         origin = pts.min(axis=0)
         perturbed = np.round((pts - origin) / voxel_size) * voxel_size + origin
         params = {"voxel_ratio": voxel_ratio, "voxel_size": float(voxel_size)}
     elif perturbation_type == "surface_jitter":
         scale = _point_cloud_scale(pts)
-        sigma_ratio = float(rng.uniform(0.008, 0.020))
+        sigma_ratio = float(rng.uniform(0.004, 0.012))
         sigma = sigma_ratio * scale
         noise = rng.normal(loc=0.0, scale=sigma, size=pts.shape).astype(np.float32)
         perturbed = pts + noise
         params = {"sigma_ratio": sigma_ratio, "sigma": float(sigma)}
     elif perturbation_type == "local_dropout":
-        drop_ratio = float(rng.uniform(0.15, 0.30))
+        drop_ratio = float(rng.uniform(0.05, 0.12))
         max_drop = max(1, len(pts) - 64)
         drop_count = min(max_drop, max(1, int(round(len(pts) * drop_ratio))))
         center_idx = int(rng.integers(0, len(pts)))
@@ -116,12 +114,12 @@ def apply_point_cloud_perturbation(
             "drop_center": center.astype(float).tolist(),
         }
     else:
-        outlier_ratio = float(rng.uniform(0.05, 0.12))
+        outlier_ratio = float(rng.uniform(0.02, 0.06))
         outlier_count = max(1, int(round(len(pts) * outlier_ratio)))
         mins = pts.min(axis=0)
         maxs = pts.max(axis=0)
         span = np.maximum(maxs - mins, 1e-3)
-        margin = 0.25 * span
+        margin = 0.15 * span
         outliers = rng.uniform(
             low=mins - margin,
             high=maxs + margin,
@@ -136,9 +134,6 @@ def apply_point_cloud_perturbation(
         "clean_point_count": int(len(pts)),
         "perturbed_point_count": int(len(perturbed)),
     }
-
-
-
 
 
 def _random_prim(rng: np.random.Generator) -> PrimitiveType:
@@ -178,19 +173,16 @@ def make_primitive(
     )
 
 
-
-
-
 def build_union_tree(rng: np.random.Generator, leaf_count: int) -> Tuple[CSGNode, Dict]:
     """Union profile with overlapping primitives, randomised types and placement."""
     leaves: List[PrimitiveNode] = []
     for i in range(leaf_count):
         angle = 2.0 * math.pi * i / max(leaf_count, 1)
-        offset = float(rng.uniform(0.15, 0.35))
-        z_jitter = float(rng.uniform(-0.15, 0.15))
+        offset = float(rng.uniform(0.06, 0.20))
+        z_jitter = float(rng.uniform(-0.10, 0.10))
         center = [offset * math.cos(angle), offset * math.sin(angle), z_jitter]
         prim_type = _random_prim(rng)
-        size = float(rng.uniform(0.30, 0.58))
+        size = float(rng.uniform(0.38, 0.62))
         rot = _random_euler(rng)
         leaves.append(make_primitive(prim_type, center, size, i, rot))
     tree = make_balanced_tree(leaves, OpType.UNION)
@@ -218,7 +210,7 @@ def build_difference_tree(rng: np.random.Generator, leaf_count: int) -> Tuple[CS
     cutters: List[PrimitiveNode] = []
     for i in range(1, leaf_count):
         cutter_type = _random_prim(rng)
-        cutter_size = float(rng.uniform(0.20, 0.42))
+        cutter_size = float(rng.uniform(0.35, 0.55))
         axis = (i - 1) % 3
         offset_scale = 0.26 if leaf_count <= 3 else 0.18
         center = np.zeros(3, dtype=np.float64)
@@ -244,6 +236,12 @@ def build_difference_tree(rng: np.random.Generator, leaf_count: int) -> Tuple[CS
 def _intersect_clipper_params(
     prim_type: PrimitiveType, rng: np.random.Generator
 ) -> Dict[str, float]:
+    """Size parameters for an intersection clipper.
+
+    Clippers are deliberately made large but anisotropic so they
+    partially extend outside the base primitive, guaranteeing that
+    each clipper leaves a visible geometric trace on the result.
+    """
     if prim_type == PrimitiveType.SPHERE:
         return {"radius": float(rng.uniform(0.60, 0.92))}
     if prim_type == PrimitiveType.BOX:
@@ -265,12 +263,15 @@ def _intersect_clipper_params(
 
 
 def build_intersection_tree(rng: np.random.Generator, leaf_count: int) -> Tuple[CSGNode, Dict]:
-    """Recoverable intersection with diverse random primitives.
+    """Recoverable intersection where each clipper protrudes from the base.
 
-    A random base primitive is intersected with random clippers.  Box clippers
-    retain the slab-like property (one thin dimension) so they leave visible
-    planar traces; sphere/cylinder/cone clippers produce curved intersection
-    traces, increasing geometric diversity.
+    The base primitive is centered at the origin. Clippers are placed with
+    an offset that guarantees they partially stick out of the base in at
+    least one direction, so every primitive leaves a visible cross-section
+    trace. This makes the intersection count inferable from visual inspection.
+
+    Key constraint: offset_magnitude >= clipper_radius - base_radius,
+    so the clipper always extends beyond the base surface.
     """
     if leaf_count <= 1:
         raise ValueError("intersection profile requires at least two primitives")
@@ -284,17 +285,26 @@ def build_intersection_tree(rng: np.random.Generator, leaf_count: int) -> Tuple[
 
     for i in range(1, leaf_count):
         clip_type = _random_prim(rng)
-        max_offset = base_size * 0.35
-        center = [
-            float(rng.uniform(-max_offset, max_offset)),
-            float(rng.uniform(-max_offset, max_offset)),
-            float(rng.uniform(-max_offset, max_offset)),
-        ]
+        clip_params = _intersect_clipper_params(clip_type, rng)
+
+        clip_radius = clip_params.get("radius", clip_params.get("hx", 0.5))
+        if clip_type == PrimitiveType.BOX:
+            dims = sorted([clip_params["hx"], clip_params["hy"], clip_params["hz"]])
+            clip_radius = dims[0]
+        min_offset = max(clip_radius - base_size, 0.05)
+        max_offset = min_offset + 0.20
+
+        axis = (i - 1) % 3
+        offset = float(rng.uniform(min_offset, max_offset))
+        direction = float(rng.choice([-1, 1]))
+        center = np.zeros(3, dtype=np.float64)
+        center[axis] = direction * offset
+
         leaves.append(
             PrimitiveNode(
                 prim_type=clip_type,
-                center=np.asarray(center, dtype=np.float64),
-                params=_intersect_clipper_params(clip_type, rng),
+                center=center,
+                params=clip_params,
                 rotation_deg=_random_euler(rng),
                 id=i,
             )
@@ -429,51 +439,21 @@ def sample_metadata(
                 "format": "png",
                 "layout": "three_view_grid",
                 "views": VIEWS_3,
-            },
-            "image_3view_pc": {
-                "available": False,
-                "format": "png",
-                "layout": "three_view_grid",
-                "views": VIEWS_3,
-            },
-            "image_3view_perturbed": {
-                "available": False,
-                "format": "png",
-                "layout": "three_view_grid",
-                "views": VIEWS_3,
+                "description": "Rendered from perturbed point cloud with back-face culling.",
             },
             "image_6view": {
                 "available": False,
                 "format": "png",
                 "layout": "six_view_grid",
                 "views": VIEWS_6,
+                "description": "Rendered from perturbed point cloud with back-face culling.",
             },
-            "image_6view_pc": {
+            "image_components": {
                 "available": False,
                 "format": "png",
-                "layout": "six_view_grid",
-                "views": VIEWS_6,
-            },
-            "image_6view_perturbed": {
-                "available": False,
-                "format": "png",
-                "layout": "six_view_grid",
-                "views": VIEWS_6,
-            },
-            "single_view": {
-                "available": False,
-                "format": "png",
-                "view": SINGLE_VIEW,
-            },
-            "single_view_pc": {
-                "available": False,
-                "format": "png",
-                "view": SINGLE_VIEW,
-            },
-            "single_view_perturbed": {
-                "available": False,
-                "format": "png",
-                "view": SINGLE_VIEW,
+                "layout": "three_view_grid",
+                "views": VIEWS_3,
+                "description": "Component-wise rendering with each primitive in a distinct color, showing the boolean structure.",
             },
         },
         "quality": {
@@ -492,21 +472,22 @@ def generate_dataset(
     seed: int,
     render_images: bool,
     img_size: int,
-    render_mode: str,
+    point_size: int,
     sample_method: str,
     mesh_resolution: int,
     point_attributes: bool,
     surface_jitter: float,
     perturbations_enabled: bool,
     perturbation_types: Sequence[str],
-    perturbed_render_mode: str,
     split: str,
+    resume: bool = False,
 ) -> None:
     output_path = Path(output_dir)
     output_path.mkdir(parents=True, exist_ok=True)
     BATCH_SIZE = 20
     all_meta: List[Dict] = []
     sample_idx = 0
+    skipped_count = 0
     perturbation_types = [item for item in perturbation_types if item]
     if perturbations_enabled:
         if not perturbation_types:
@@ -523,8 +504,20 @@ def generate_dataset(
         profile_dir.mkdir(parents=True, exist_ok=True)
 
         for i in range(samples_per_profile):
-            batch_index = i // BATCH_SIZE
-            batch_seed = seed + batch_index
+            batch_seed = seed + i
+            sample_id = f"sample_{i + 1:06d}"
+            sample_dir = profile_dir / sample_id
+            meta_path = sample_dir / "meta.json"
+
+            if resume and meta_path.is_file():
+                with meta_path.open() as f:
+                    meta = json.load(f)
+                all_meta.append(meta)
+                sample_idx += 1
+                skipped_count += 1
+                print(f"[{sample_idx}] SKIP profile={profile} {sample_id} (already exists)")
+                continue
+
             rng = np.random.default_rng(batch_seed)
             leaf_count = int(rng.integers(count_range[0], count_range[1] + 1))
             if profile in {"union", "intersection", "difference"}:
@@ -543,11 +536,8 @@ def generate_dataset(
             else:
                 raise ValueError(f"unknown sample method: {sample_method}")
 
-            sample_id = f"sample_{i + 1:06d}"
-            sample_dir = profile_dir / sample_id
             sample_dir.mkdir(parents=True, exist_ok=True)
             ply_path = sample_dir / "point_cloud.ply"
-            meta_path = sample_dir / "meta.json"
             normals = estimate_surface_normals(tree, points) if point_attributes else None
             colors = colorize_points(points, normals) if point_attributes else None
             write_ply(ply_path, points, normals=normals, colors=colors)
@@ -583,6 +573,9 @@ def generate_dataset(
                     normals=perturbed_normals,
                     colors=perturbed_colors,
                 )
+
+            comp_pts = None
+            comp_rgb = None
 
             if profile_meta["is_boolean"]:
                 comp_n = max(n_points // len(tree.leaves()), 512)
@@ -645,11 +638,11 @@ def generate_dataset(
                     "enabled": bool(perturbations_enabled),
                     "selection": "uniform_random_per_sample" if perturbations_enabled else "disabled",
                     "candidate_types": list(perturbation_types),
-                    "perturbed_render_mode": perturbed_render_mode,
                 },
                 "render_images": bool(render_images),
                 "img_size": int(img_size),
-                "render_mode": render_mode,
+"render_mode": "points",
+                "point_size": int(point_size),
                 "point_attributes": {
                     "normals": bool(normals is not None),
                     "rgb": bool(colors is not None),
@@ -661,126 +654,85 @@ def generate_dataset(
             }
 
             if render_images:
-                if profile == "visible_control":
-                    single_view_path = sample_dir / "single_view.png"
-                    if render_mode.startswith("sdf_"):
-                        sdf_mode = render_mode.replace("sdf_", "", 1)
-                        vp = SDF_VIEWPOINTS[SINGLE_VIEW]
-                        single_img = render_sdf_view(
-                            tree,
-                            vp["view_dir"],
-                            vp["up"],
-                            img_size=img_size,
-                            mode=sdf_mode,
-                        )
-                    else:
-                        point_size = 2 if render_mode == "points" else 3
-                        single_img = render_multiview(
-                            points,
-                            img_size=img_size,
-                            point_size=point_size,
-                            views=[SINGLE_VIEW],
-                            mode=render_mode,
-                        )[SINGLE_VIEW]
-                    single_img.save(single_view_path)
-                    meta["inputs"]["single_view"]["available"] = True
-                elif render_mode.startswith("sdf_"):
-                    sdf_mode = render_mode.replace("sdf_", "", 1)
-                    views_3 = render_sdf_multiview(tree, img_size=img_size, views=VIEWS_3, mode=sdf_mode)
-                    views_6 = render_sdf_multiview(tree, img_size=img_size, views=VIEWS_6, mode=sdf_mode)
-                else:
-                    point_size = 2 if render_mode == "points" else 3
-                    views_3 = render_multiview(
-                        points,
-                        img_size=img_size,
-                        point_size=point_size,
-                        views=VIEWS_3,
-                        mode=render_mode,
-                    )
-                    views_6 = render_multiview(
-                        points,
-                        img_size=img_size,
-                        point_size=point_size,
-                        views=VIEWS_6,
-                        mode=render_mode,
-                    )
-                if profile != "visible_control":
-                    grid_3 = create_multiview_grid(views_3, cols=3)
-                    render_3view_path = sample_dir / "image_3view.png"
-                    grid_3.save(render_3view_path)
-                    meta["inputs"]["image_3view"]["available"] = True
-
-                    grid_6 = create_multiview_grid(views_6, cols=3)
-                    render_6view_path = sample_dir / "image_6view.png"
-                    grid_6.save(render_6view_path)
-                    meta["inputs"]["image_6view"]["available"] = True
-
+                views_clean_3 = render_multiview(
+                    points, img_size=img_size, point_size=point_size,
+                    views=VIEWS_3, colors=colors if colors is not None else None,
+                )
+                views_clean_6 = render_multiview(
+                    points, img_size=img_size, point_size=point_size,
+                    views=VIEWS_6, colors=colors if colors is not None else None,
+                )
                 if perturbed_points is not None:
-                    point_size = 2 if perturbed_render_mode == "points" else 3
-                    if profile == "visible_control":
-                        single_view_pc = render_multiview(
-                            points,
-                            img_size=img_size,
-                            point_size=point_size,
-                            views=[SINGLE_VIEW],
-                            mode=perturbed_render_mode,
-                        )[SINGLE_VIEW]
-                        single_view_pc.save(sample_dir / "single_view_pc.png")
-                        meta["inputs"]["single_view_pc"]["available"] = True
-                        single_view_perturbed = render_multiview(
-                            perturbed_points,
-                            img_size=img_size,
-                            point_size=point_size,
-                            views=[SINGLE_VIEW],
-                            mode=perturbed_render_mode,
-                        )[SINGLE_VIEW]
-                        single_view_perturbed.save(sample_dir / "single_view_perturbed.png")
-                        meta["inputs"]["single_view_perturbed"]["available"] = True
-                    else:
-                        views_3_pc = render_multiview(
-                            points,
-                            img_size=img_size,
-                            point_size=point_size,
-                            views=VIEWS_3,
-                            mode=perturbed_render_mode,
-                        )
-                        views_6_pc = render_multiview(
-                            points,
-                            img_size=img_size,
-                            point_size=point_size,
-                            views=VIEWS_6,
-                            mode=perturbed_render_mode,
-                        )
-                        views_3_perturbed = render_multiview(
-                            perturbed_points,
-                            img_size=img_size,
-                            point_size=point_size,
-                            views=VIEWS_3,
-                            mode=perturbed_render_mode,
-                        )
-                        views_6_perturbed = render_multiview(
-                            perturbed_points,
-                            img_size=img_size,
-                            point_size=point_size,
-                            views=VIEWS_6,
-                            mode=perturbed_render_mode,
-                        )
-                        create_multiview_grid(views_3_pc, cols=3).save(
-                            sample_dir / "image_3view_pc.png"
-                        )
-                        create_multiview_grid(views_6_pc, cols=3).save(
-                            sample_dir / "image_6view_pc.png"
-                        )
-                        create_multiview_grid(views_3_perturbed, cols=3).save(
-                            sample_dir / "image_3view_perturbed.png"
-                        )
-                        create_multiview_grid(views_6_perturbed, cols=3).save(
-                            sample_dir / "image_6view_perturbed.png"
-                        )
-                        meta["inputs"]["image_3view_pc"]["available"] = True
-                        meta["inputs"]["image_6view_pc"]["available"] = True
-                        meta["inputs"]["image_3view_perturbed"]["available"] = True
-                        meta["inputs"]["image_6view_perturbed"]["available"] = True
+                    views_perturbed_3 = render_multiview(
+                        perturbed_points, img_size=img_size, point_size=point_size,
+                        views=VIEWS_3, colors=perturbed_colors if perturbed_colors is not None else None,
+                    )
+                    views_perturbed_6 = render_multiview(
+                        perturbed_points, img_size=img_size, point_size=point_size,
+                        views=VIEWS_6, colors=perturbed_colors if perturbed_colors is not None else None,
+                    )
+                else:
+                    views_perturbed_3 = None
+                    views_perturbed_6 = None
+
+                dir_3view = sample_dir / "3view"
+                dir_6view = sample_dir / "6view"
+                dir_3view.mkdir(exist_ok=True)
+                dir_6view.mkdir(exist_ok=True)
+                for view_name, view_img in views_clean_3.items():
+                    view_img.save(dir_3view / f"view_{view_name}.png")
+                for view_name, view_img in views_clean_6.items():
+                    view_img.save(dir_6view / f"view_{view_name}.png")
+                meta["inputs"]["image_3view"]["available"] = True
+                meta["inputs"]["image_6view"]["available"] = True
+                meta["inputs"]["view_images"] = {
+                    "available": True,
+                    "format": "png",
+                    "description": "Individual view images for multi-image API input, organized in 3view/ and 6view/ subdirectories.",
+                    "views_3view": list(views_clean_3.keys()),
+                    "views_6view": list(views_clean_6.keys()),
+                }
+
+                if views_perturbed_3 is not None:
+                    dir_3view_perturbed = sample_dir / "3view_perturbed"
+                    dir_6view_perturbed = sample_dir / "6view_perturbed"
+                    dir_3view_perturbed.mkdir(exist_ok=True)
+                    dir_6view_perturbed.mkdir(exist_ok=True)
+                    for view_name, view_img in views_perturbed_3.items():
+                        view_img.save(dir_3view_perturbed / f"view_{view_name}.png")
+                    for view_name, view_img in views_perturbed_6.items():
+                        view_img.save(dir_6view_perturbed / f"view_{view_name}.png")
+                    meta["inputs"]["image_3view_perturbed"] = {
+                        "available": True,
+                        "format": "png",
+                        "layout": "three_view_grid",
+                        "views": VIEWS_3,
+                        "description": "Perturbed point cloud rendered from 3 views.",
+                    }
+                    meta["inputs"]["image_6view_perturbed"] = {
+                        "available": True,
+                        "format": "png",
+                        "layout": "six_view_grid",
+                        "views": VIEWS_6,
+                        "description": "Perturbed point cloud rendered from 6 views.",
+                    }
+
+                if comp_pts is not None and comp_rgb is not None:
+                    views_comp = render_multiview(
+                        comp_pts, img_size=img_size, point_size=point_size,
+                        views=VIEWS_3, colors=comp_rgb,
+                    )
+                    dir_comp = sample_dir / "components"
+                    dir_comp.mkdir(exist_ok=True)
+                    for view_name, view_img in views_comp.items():
+                        view_img.save(dir_comp / f"view_{view_name}.png")
+                    meta["inputs"]["image_components"] = {
+                        "available": True,
+                        "format": "png",
+                        "layout": "three_view_grid",
+                        "views": VIEWS_3,
+                        "description": "Component-wise rendering with each primitive in a distinct color, showing the boolean structure.",
+                    }
 
             with meta_path.open("w") as f:
                 json.dump(meta, f, indent=2)
@@ -804,34 +756,33 @@ def generate_dataset(
         "seed_strategy": f"batch_{BATCH_SIZE}_sequential",
         "split": split,
         "profiles": list(profiles),
-        "storage_layout": {
+"storage_layout": {
             "sample_dir": "{profile_id}/{sample_id}",
             "sample_metadata": "{profile_id}/{sample_id}/meta.json",
             "point_cloud": "{profile_id}/{sample_id}/point_cloud.ply",
             "point_cloud_perturbed": "{profile_id}/{sample_id}/point_cloud_perturbed.ply",
             "point_cloud_components": "{profile_id}/{sample_id}/point_cloud_components.ply",
-            "image_3view": "{profile_id}/{sample_id}/image_3view.png",
-            "image_3view_pc": "{profile_id}/{sample_id}/image_3view_pc.png",
-            "image_3view_perturbed": "{profile_id}/{sample_id}/image_3view_perturbed.png",
-            "image_6view": "{profile_id}/{sample_id}/image_6view.png",
-            "image_6view_pc": "{profile_id}/{sample_id}/image_6view_pc.png",
-            "image_6view_perturbed": "{profile_id}/{sample_id}/image_6view_perturbed.png",
-            "single_view": "{profile_id}/{sample_id}/single_view.png",
-            "single_view_pc": "{profile_id}/{sample_id}/single_view_pc.png",
-            "single_view_perturbed": "{profile_id}/{sample_id}/single_view_perturbed.png",
+            "image_3view": "{profile_id}/{sample_id}/3view/",
+            "image_6view": "{profile_id}/{sample_id}/6view/",
+            "image_3view_perturbed": "{profile_id}/{sample_id}/3view_perturbed/",
+            "image_6view_perturbed": "{profile_id}/{sample_id}/6view_perturbed/",
+            "image_components": "{profile_id}/{sample_id}/components/",
+            "view_images_3view": "{profile_id}/{sample_id}/3view/",
+            "view_images_6view": "{profile_id}/{sample_id}/6view/",
+            "view_images_components": "{profile_id}/{sample_id}/components/",
         },
         "perturbations": {
             "enabled": bool(perturbations_enabled),
             "selection": "uniform_random_per_sample" if perturbations_enabled else "disabled",
             "candidate_types": list(perturbation_types),
-            "perturbed_render_mode": perturbed_render_mode,
         },
         "count_range": list(count_range),
         "samples_per_profile": int(samples_per_profile),
         "n_points": int(n_points),
         "render_images": bool(render_images),
         "img_size": int(img_size),
-        "render_mode": render_mode,
+        "render_mode": "points",
+        "point_size": int(point_size),
         "sample_method": sample_method,
         "mesh_resolution": int(mesh_resolution),
         "surface_jitter": float(surface_jitter),
@@ -844,7 +795,8 @@ def generate_dataset(
     }
     with (output_path / "dataset_index.json").open("w") as f:
         json.dump(index, f, indent=2)
-    print(f"Saved dataset index: {output_path / 'dataset_index.json'}")
+    resume_msg = f" (skipped {skipped_count} existing)" if resume and skipped_count > 0 else ""
+    print(f"Saved dataset index: {output_path / 'dataset_index.json'} ({len(all_meta)} samples){resume_msg}")
 
 
 def main() -> None:
@@ -855,20 +807,11 @@ def main() -> None:
     parser.add_argument("--max-count", type=int, default=4)
     parser.add_argument("--profiles", default="visible_control,union,intersection,difference",
                         help="Comma-separated profiles. Recommended: visible_control,union,intersection,difference.")
-    parser.add_argument("--n-points", type=int, default=8192)
+    parser.add_argument("--n-points", type=int, default=32768)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--img-size", type=int, default=224)
-    parser.add_argument("--render-mode", default="sdf_shaded",
-                        choices=[
-                            "points",
-                            "surface",
-                            "depth",
-                            "silhouette",
-                            "sdf_shaded",
-                            "sdf_depth",
-                            "sdf_normal",
-                            "sdf_silhouette",
-                        ])
+    parser.add_argument("--point-size", type=int, default=3,
+                        help="Point size in pixels for rendering")
     parser.add_argument("--sample-method", default="grid", choices=["grid", "sdf"],
                         help="Point-cloud sampling method. 'grid' uses SDF grid zero crossings.")
     parser.add_argument("--mesh-resolution", type=int, default=96,
@@ -880,15 +823,14 @@ def main() -> None:
     parser.add_argument("--perturbations",
                         default="voxel_quantization,surface_jitter,local_dropout,outlier_injection",
                         help="Comma-separated point-cloud perturbations sampled uniformly per sample")
-    parser.add_argument("--perturbed-render-mode", default="surface",
-                        choices=["points", "surface", "depth", "silhouette"],
-                        help="Point-cloud renderer mode for perturbed image artifacts")
     parser.add_argument("--no-point-attributes", action="store_true",
                         help="Skip PLY normals/RGB colors for faster generation")
     parser.add_argument("--no-perturb", action="store_true",
                         help="Disable random perturbed point-cloud artifacts")
     parser.add_argument("--no-render", action="store_true")
     parser.add_argument("--smoke", action="store_true", help="Generate a tiny fast dataset")
+    parser.add_argument("--resume", action="store_true",
+                        help="Skip samples that already have meta.json (resume interrupted generation)")
     args = parser.parse_args()
 
     if args.smoke:
@@ -909,15 +851,15 @@ def main() -> None:
         seed=args.seed,
         render_images=not args.no_render,
         img_size=args.img_size,
-        render_mode=args.render_mode,
+        point_size=args.point_size,
         sample_method=args.sample_method,
         mesh_resolution=args.mesh_resolution,
         point_attributes=not args.no_point_attributes,
         surface_jitter=args.surface_jitter,
         perturbations_enabled=not args.no_perturb,
         perturbation_types=perturbation_types,
-        perturbed_render_mode=args.perturbed_render_mode,
         split=args.split,
+        resume=args.resume,
     )
 
 

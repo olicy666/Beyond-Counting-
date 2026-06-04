@@ -9,8 +9,17 @@ PROFILES=(visible_control union intersection difference)
 SEEDS=(1 1001 2001 3001)
 N_SAMPLES=1000
 
+RESUME_FLAG=""
+if [ "${RESUME:-0}" = "1" ]; then
+    RESUME_FLAG="--resume"
+fi
+
 COMMON_ARGS=(
     --samples-per-profile "$N_SAMPLES"
+    --n-points 32768
+    --point-size 3
+    
+    $RESUME_FLAG
 )
 
 for i in "${!PROFILES[@]}"; do
@@ -31,7 +40,7 @@ echo "========================================="
 echo "Merging dataset index ..."
 echo "========================================="
 
-"$PYTHON" - <<'MERGE_SCRIPT'
+"$PYTHON" - "$OUTPUT_DIR" <<'MERGE_SCRIPT'
 import json
 from pathlib import Path
 import sys
@@ -67,7 +76,7 @@ merged_path = output_dir / "dataset_index.json"
 with merged_path.open("w") as f:
     json.dump(merged_index, f, indent=2)
 print(f"Merged index saved to {merged_path} ({len(all_samples)} samples)")
-MERGE_SCRIPT "$OUTPUT_DIR"
+MERGE_SCRIPT
 
 echo ""
 echo "All done! Output in: ${OUTPUT_DIR}"

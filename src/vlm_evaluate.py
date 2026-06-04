@@ -19,21 +19,16 @@ from typing import Dict, List
 import numpy as np
 from PIL import Image
 
-from multiview_renderer import load_ply_points, render_multiview, create_multiview_grid
+from multiview_renderer import load_ply_with_attributes, render_multiview, create_multiview_grid
 
 
 DEFAULT_STORAGE_LAYOUT = {
     "point_cloud": "{profile_id}/{sample_id}/point_cloud.ply",
     "point_cloud_perturbed": "{profile_id}/{sample_id}/point_cloud_perturbed.ply",
-    "image_3view": "{profile_id}/{sample_id}/image_3view.png",
-    "image_3view_pc": "{profile_id}/{sample_id}/image_3view_pc.png",
-    "image_3view_perturbed": "{profile_id}/{sample_id}/image_3view_perturbed.png",
-    "image_6view": "{profile_id}/{sample_id}/image_6view.png",
-    "image_6view_pc": "{profile_id}/{sample_id}/image_6view_pc.png",
-    "image_6view_perturbed": "{profile_id}/{sample_id}/image_6view_perturbed.png",
+    "image_3view": "{profile_id}/{sample_id}/3view/",
+    "image_6view": "{profile_id}/{sample_id}/6view/",
+    "image_components": "{profile_id}/{sample_id}/components/",
     "single_view": "{profile_id}/{sample_id}/single_view.png",
-    "single_view_pc": "{profile_id}/{sample_id}/single_view_pc.png",
-    "single_view_perturbed": "{profile_id}/{sample_id}/single_view_perturbed.png",
 }
 
 IMAGE_INPUTS = {
@@ -253,8 +248,8 @@ def main():
                 grid_img = Image.open(cache_path).convert("RGB")
             else:
                 cache_path.parent.mkdir(parents=True, exist_ok=True)
-                points = load_ply_points(str(ply_path))
-                views = render_multiview(points, img_size=args.img_size)
+                points, _, colors = load_ply_with_attributes(str(ply_path))
+                views = render_multiview(points, img_size=args.img_size, colors=colors)
                 grid_img = create_multiview_grid(views)
                 grid_img.save(cache_path)
         else:
@@ -264,8 +259,8 @@ def main():
                 else "point_cloud"
             )
             ply_path = sample_point_cloud_path(dataset_dir, dataset_index, sample, point_cloud_input)
-            points = load_ply_points(str(ply_path))
-            views = render_multiview(points, img_size=args.img_size)
+            points, _, colors = load_ply_with_attributes(str(ply_path))
+            views = render_multiview(points, img_size=args.img_size, colors=colors)
             grid_img = create_multiview_grid(views)
 
         response = ask_vlm_count(model, processor, grid_img, prompt=args.prompt)

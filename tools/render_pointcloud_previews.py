@@ -24,7 +24,7 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from multiview_renderer import create_multiview_grid, load_ply_points, render_multiview  # noqa: E402
+from multiview_renderer import create_multiview_grid, load_ply_with_attributes, render_multiview  # noqa: E402
 
 
 def read_ply_vertices(path: Path) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
@@ -104,8 +104,11 @@ def render_scatter(path: Path, output: Path, max_points: int, seed: int) -> None
 
 
 def render_surface_grid(path: Path, output: Path, img_size: int, point_size: int) -> None:
-    points = load_ply_points(str(path))
-    views = render_multiview(points, img_size=img_size, point_size=point_size, mode="surface")
+    points, normals, colors = load_ply_with_attributes(str(path))
+    views = render_multiview(
+        points, img_size=img_size, point_size=point_size,
+        colors=colors,
+    )
     output.parent.mkdir(parents=True, exist_ok=True)
     create_multiview_grid(views).save(output)
 

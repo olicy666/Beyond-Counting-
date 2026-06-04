@@ -1,0 +1,17 @@
+{
+    "api_key": "tp-cx6p040cqz9xv9xth1y4vrkl7fktxm82qyue2g0crq99b8lj",
+    "base_url": "https://token-plan-cn.xiaomimimo.com/v1",
+    "model": "mimo-v2.5",
+    "max_concurrent": 8,
+    "max_retries": 5,
+    "retry_delay": 2,
+    "temperature": 0.0,
+    "max_tokens": 16384,
+    "prompt": "",
+    "profile_prompts": {
+        "visible_control": "The above images show the same 3D shape from different viewing angles. This shape is composed of several basic primitive solids (spheres, boxes, cylinders, or cones) that are placed separately without any Boolean operations — every primitive is directly visible. Simply count how many distinct primitive solids you can see. At the end of your response, write your final answer on a separate line in the format: Answer: X",
+        "union": "The above images show the same 3D shape from different viewing angles. This shape was constructed by UNIONING (merging) several basic primitive solids such as spheres, boxes, cylinders, and cones. When primitives are unioned, they merge into a single connected surface, so multiple overlapping primitives may look like one object. Your task is to count the TOTAL number of primitive solids that were used, including those whose surfaces overlap and are no longer distinguishable. Look for clues like surface curvature changes, unusual bulges, or seams that suggest overlapping primitives. At the end of your response, write your final answer on a separate line in the format: Answer: X",
+        "intersection": "The above images show the same 3D shape from different viewing angles. This shape was constructed by INTERSECTING several basic primitive solids such as spheres, boxes, cylinders, and cones. The intersection keeps only the region common to ALL primitives, so the visible shape is only a fraction of each original primitive. Your task is to count the TOTAL number of primitive solids that were used, including those that were clipped away. Look for clues like sharp edges, flat faces in unexpected orientations, or curvature transitions that suggest where one primitive was cut by another. At the end of your response, write your final answer on a separate line in the format: Answer: X",
+        "difference": "The above images show the same 3D shape from different viewing angles. This shape was constructed by SUBTRACTING (carving out) some primitive solids from a base primitive using Boolean difference operations. The subtractive primitives are completely removed and invisible, but they leave behind cavities, holes, or indentations on the surface. Your task is to count the TOTAL number of primitive solids, including BOTH the base primitive(s) AND the subtractive cutters that were removed. Look for clues like holes, concave dents, or carved-out regions that indicate a hidden subtractive primitive. At the end of your response, write your final answer on a separate line in the format: Answer: X"
+    }
+}

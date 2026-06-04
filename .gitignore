@@ -55,6 +55,10 @@ paper/*.fdb_latexmk
 paper/*.synctex.gz
 paper/main.pdf
 
+# Log files
+*.log
+=1.0
+
 # Large binary files
 *.ply
 *.h5
